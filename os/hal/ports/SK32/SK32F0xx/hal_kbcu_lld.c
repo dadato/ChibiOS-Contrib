@@ -255,7 +255,7 @@ void kbcu_lld_disable(void) {
  * @param[in] frame_count frame count value (0x00..0xFF)
  */
 void kbcu_lld_itconfig(kbcu_it_t it, uint8_t frame_count) {
-  uint32_t ier = (KBCU->IER & ~SK32_KBCU_IER_OWNED_MASK);
+  uint32_t ier = (KBCU->IER & ~(SK32_KBCU_IER_OWNED_MASK));
 
   ier |= (uint32_t)it & (KBCU_IER_FRAMEIE | KBCU_IER_COLIE | KBCU_IER_KEYIE);
   ier |= (uint32_t)frame_count << 16;
@@ -354,18 +354,21 @@ void kbcu_lld_dma_config(kbcu_dmabase_t base, uint16_t burst_length) {
  *          request line is routed to the KBCU and the peripheral clock of the
  *          output path is enabled.  A burst is then programmed by writing the
  *          DCR register (base + burst length) and the channel is armed.  The
- *          application updates the framebuffer in RAM and calls this function
- *          again to reload the frame; the DMA runs in single-shot mode.
+ *          channel runs in circular mode with 32 bit words: every word is one
+ *          LED (R | G << 8 | B << 16 | mask << 24) and the KBCU keeps reading
+ *          the framebuffer frame after frame, the application only has to
+ *          update the RAM buffer contents.
  *
  * @param[in] base       DMA base address (@p kbcu_dmabase_t)
  * @param[in] burst_length DMA burst length (0x00..0x1F)
- * @param[in] framebuf   pointer to the RGB frame buffer in RAM
- * @param[in] size       number of bytes to transfer
+ * @param[in] framebuf   pointer to the RGB frame buffer in RAM (32 bit words)
+ * @param[in] size       size of the frame buffer in bytes (multiple of 4)
  */
 void kbcu_lld_led_dma_start(kbcu_dmabase_t base, uint16_t burst_length,
                             const uint8_t *framebuf, size_t size) {
   osalDbgCheck(framebuf != NULL);
   osalDbgCheck(size > 0U);
+  osalDbgCheck((size & 3U) == 0U);
 
   if (kbcu_stream == NULL) {
     /* Enabling the SYSCFG clock (needed for the request remapping) and the
@@ -386,11 +389,14 @@ void kbcu_lld_led_dma_start(kbcu_dmabase_t base, uint16_t burst_length,
 
   dmaStreamSetPeripheral(kbcu_stream, &KBCU->DMAR);
   dmaStreamSetMemory0(kbcu_stream, framebuf);
-  dmaStreamSetTransactionSize(kbcu_stream, (uint32_t)size);
+  dmaStreamSetTransactionSize(kbcu_stream, (uint32_t)(size / 4U));
   dmaStreamSetMode(kbcu_stream, SK32_KBCU_DMA_MODE);
 
-  /* Enabling the KBCU DMA burst (BEN) then arming the channel.*/
-  KBCU->CR0 |= KBCU_CR0_BEN;
+  /* CR0.BEN is the LED blink enable, not a DMA enable: setting it makes the
+     PWM outputs switch on and off following the CR1.FC frame ratio, which
+     shows up as a constantly flickering LED matrix.  The KBCU already raises
+     the COLUMN events and DMA requests as soon as it is enabled, so no extra
+     enable bit is required here.*/
   dmaStreamEnable(kbcu_stream);
 }
 
@@ -403,7 +409,6 @@ void kbcu_lld_led_dma_stop(void) {
     dmaStreamFree(kbcu_stream);
     kbcu_stream = NULL;
   }
-  KBCU->CR0 &= ~KBCU_CR0_BEN;
 }
 
 #endif /* HAL_USE_KBCU */
