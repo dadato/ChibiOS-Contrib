@@ -108,12 +108,16 @@
 
 /**
  * @brief   MCCR mode of the KBCU DMA transfers (memory to peripheral,
- *          memory pointer increment, no peripheral increment, priority).
+ *          memory pointer increment, 32 bit words, circular mode).
+ * @note    Mirrors the vendor RGB keyboard demo: one 32 bit word per LED
+ *          (R | G << 8 | B << 16 | mask << 24), circular DMA keeps feeding
+ *          the KBCU frame after frame from the same RAM buffer.
  */
 #define SK32_KBCU_DMA_MODE              (SK32_DMA_CR_DIR_M2P  |             \
                                          SK32_DMA_CR_MINC      |             \
-                                         SK32_DMA_CR_PSIZE_BYTE|             \
-                                         SK32_DMA_CR_MSIZE_BYTE|             \
+                                         SK32_DMA_CR_CIRC      |             \
+                                         SK32_DMA_CR_PSIZE_WORD|             \
+                                         SK32_DMA_CR_MSIZE_WORD|             \
                                          SK32_DMA_CR_PL(SK32_KBCU_DMA_PRIORITY))
 
 /*===========================================================================*/
