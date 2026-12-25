@@ -109,9 +109,9 @@ void _pal_lld_setgroupmode(ioportid_t port,
       uint32_t altrmask, m1, m2, m4;
 
       altrmask = altr << ((bit & 7) * 4);
-      m1 = 1 << bit;
-      m2 = 3 << (bit * 2);
-      m4 = 15 << ((bit & 7) * 4);
+      m1 = 1U << bit;
+      m2 = 3U << (bit * 2U);
+      m4 = 15U << ((bit & 7U) * 4U);
       port->OTYPER  = (port->OTYPER & ~m1) | otyper;
       port->OSPEEDR = (port->OSPEEDR & ~m2) | ospeedr;
       port->PUPDR   = (port->PUPDR & ~m2) | pupdr;
