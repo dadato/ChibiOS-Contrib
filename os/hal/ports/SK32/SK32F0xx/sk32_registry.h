@@ -230,13 +230,16 @@
 #define STM32_FLASH_LINE_SIZE           2
 #endif
 #if !defined(STM32_FLASH_SECTOR_SIZE)
-#define STM32_FLASH_SECTOR_SIZE         2048U
+/* EFL/wear-leveling 统一按 512 B 页工作：平台启动时写 FLASH->ECR = 0（EPS=00），
+ * 与 bootloader 的 512 B 页配置一致；bootloader 跳转前也是按 512 B 擦除。 */
+#define STM32_FLASH_SECTOR_SIZE         512U
 #endif
 #if !defined(STM32_FLASH_NUMBER_OF_BANKS)
 #define STM32_FLASH_NUMBER_OF_BANKS     1
 #endif
 #if !defined(STM32_FLASH_SECTORS_PER_BANK)
-#define STM32_FLASH_SECTORS_PER_BANK    64U
+/* 128 KB / 512 B 页的默认值；efl_lld_init() 会按 F_SIZE 运行期重算 */
+#define STM32_FLASH_SECTORS_PER_BANK    256U
 #endif
 
 /**
