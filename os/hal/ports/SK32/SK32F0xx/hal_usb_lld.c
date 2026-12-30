@@ -68,14 +68,42 @@
 /**< 3.3V range, supply from the internal LDO, LDO enabled. */
 #define SK32_PWR_CR_PHY_3V3_LDO        (SK32_PWR_CR_LDO_EN | SK32_PWR_CR_LDO_SEL)
 
+/* Settling loops executed between the EP0 FIFO read and the servicing of a
+   SETUP packet, see usb_lld_read_setup().*/
+#define SK32_EP0_SETUP_SETTLE_LOOPS    48U
+
+#if SK32_USB_USE_USB1 || defined(__DOXYGEN__)
 /**
- * @brief   Delay between the USB peripheral bring-up and the D+ pull-up.
- * @note   The host starts enumerating as soon as it sees the pull-up; the PHY
- *         and its 48 MHz reference must be stable by then.
+ * @brief   Starts the clock recovery system trimming PLL48 against USB SOF.
+ * @note    The USB 48 MHz reference (PLL48) is an internal RC oscillator whose
+ *          reset trim is not accurate enough for USB full speed.  The vendor
+ *          driver always enables CRS with the USB SOF as sync source; without
+ *          it the first enumeration after power-up intermittently fails
+ *          (Windows reports "Device Descriptor Request Failed") because the
+ *          signalling stays outside the +-0.25% USB tolerance while the RC
+ *          settles.
  */
-#if !defined(SK32_USB_START_SETTLE_MS)
-#define SK32_USB_START_SETTLE_MS       20U
-#endif
+static void usb_lld_crs_start(void) {
+
+  RCC->APB1ENR |= RCC_APB1ENR_CRSEN;
+
+  CRS->CR   = 0U;
+  CRS->CFGR = (48000U - 1U) |                   /* RELOAD, 1 ms window.      */
+              (30U << 16U) |                    /* FELIM.                    */
+              (2U << 28U);                      /* SYNCSRC = USB SOF.        */
+  CRS->CR   = (32U << 8U) |                     /* Initial trim (vendor BSP).*/
+              CRS_CR_AUTOTRIMEN | CRS_CR_CEN;
+}
+
+/**
+ * @brief   Stops the clock recovery system.
+ */
+static void usb_lld_crs_stop(void) {
+
+  CRS->CR = 0U;
+  RCC->APB1ENR &= ~RCC_APB1ENR_CRSEN;
+}
+#endif /* SK32_USB_USE_USB1 */
 
 /*===========================================================================*/
 /* Driver exported variables.                                                */
@@ -134,6 +162,7 @@ static const USBEndpointConfig ep0config = {
  *          after the FIFO pop, exactly like the vendor driver does.
  */
 static bool ep0_setup_pending = false;
+
 
 /**
  * @brief   Set when the last packet of an EP0 OUT data phase has been
@@ -307,7 +336,6 @@ static void usb_fifo_write(uint8_t ep, const uint8_t *buf, size_t n) {
  * @notapi
  */
 static void usb_fifo_read(uint8_t ep, uint8_t *buf, size_t n) {
-
   /* The FIFO windows are directly addressed, no INDEX selection needed.*/
   while (n > 0U) {
     *buf++ = SK32_USB->FIFO[ep];
@@ -413,12 +441,14 @@ static void usb_serve_in(USBDriver *usbp, usbep_t ep) {
          terminating zero length packet). Without DATEND the controller
          would keep NAKing the host's status OUT packet and the control
          transfer would never complete, forcing the host to reset the bus.*/
-      if (usb_ep0_in_datend(usbp, isp->txsize,
-                            (isp->txsize - isp->txcnt) - n, n)) {
-        SK32_USB->CSR |= SK32_CSR0_DATEND | SK32_CSR0_IPKTRD;
+      bool datend = usb_ep0_in_datend(usbp, isp->txsize,
+                                      (isp->txsize - isp->txcnt) - n, n);
+
+      if (datend) {
+        SK32_USB->CSR = SK32_CSR0_DATEND | SK32_CSR0_IPKTRD;
       }
       else {
-        SK32_USB->CSR |= SK32_CSR0_IPKTRD;
+        SK32_USB->CSR = SK32_CSR0_IPKTRD;
       }
     }
     else {
@@ -469,7 +499,7 @@ static void usb_serve_out(USBDriver *usbp, usbep_t ep) {
      discarded and the endpoint re-armed to avoid locking out the host.*/
   if ((usbp->receiving & (uint16_t)((unsigned)1U << (unsigned)ep)) == 0U) {
     if (ep == 0U) {
-      SK32_USB->CSR |= SK32_CSR0_SEROPKTRD;
+      SK32_USB->CSR = SK32_CSR0_SEROPKTRD;
     }
     else {
       SK32_USB->OUTCSR1 &= (uint8_t)~SK32_OUTCSR1_OPKTRD;
@@ -505,7 +535,7 @@ static void usb_serve_out(USBDriver *usbp, usbep_t ep) {
          core then treats the first full size data packet as the end of the
          data stage and answers the following IN token with a STALL (this is
          exactly the intermittent GET_DESCRIPTOR(report) failure).*/
-      SK32_USB->CSR |= SK32_CSR0_SEROPKTRD;
+      SK32_USB->CSR = SK32_CSR0_SEROPKTRD;
     }
     else {
       if ((n < (size_t)epcp->out_maxsize) || (osp->rxpkts == 1U)) {
@@ -513,11 +543,11 @@ static void usb_serve_out(USBDriver *usbp, usbep_t ep) {
            DATEND makes the controller send the status IN zero length
            packet by itself, usb_lld_start_in() will synthesize the
            transfer completion instead of arming a second packet.*/
-        SK32_USB->CSR |= SK32_CSR0_SEROPKTRD | SK32_CSR0_DATEND;
+        SK32_USB->CSR = SK32_CSR0_SEROPKTRD | SK32_CSR0_DATEND;
         ep0_out_status_pending = true;
       }
       else {
-        SK32_USB->CSR |= SK32_CSR0_SEROPKTRD;
+        SK32_USB->CSR = SK32_CSR0_SEROPKTRD;
       }
     }
   }
@@ -560,7 +590,7 @@ static void usb_serve_ep0_setup(USBDriver *usbp) {
 
   /* The setup callback did not consume the packet, discarding it.*/
   if (ep0_setup_pending) {
-    SK32_USB->CSR |= SK32_CSR0_SEROPKTRD;
+    SK32_USB->CSR = SK32_CSR0_SEROPKTRD;
     ep0_setup_pending = false;
   }
 #if defined(SK32_USB_TRACE)
@@ -602,7 +632,7 @@ static void usb_serve_ep0(USBDriver *usbp) {
      machine is still inside the previous (aborted) transfer.*/
   setup_aborted = (csr & SK32_CSR0_SETUPEND) != 0U;
   if (setup_aborted) {
-    SK32_USB->CSR |= SK32_CSR0_SERSETUPEND;
+    SK32_USB->CSR = SK32_CSR0_SERSETUPEND;
   }
 
   /* A STALL handshake has been sent, clearing the status flag.*/
@@ -619,7 +649,19 @@ static void usb_serve_ep0(USBDriver *usbp) {
     if (setup_aborted ||
         (usbp->ep0state == USB_EP0_STP_WAITING) ||
         (usbp->ep0state == USB_EP0_ERROR)) {
-      usb_serve_ep0_setup(usbp);
+      if (usb_get_rx_count() == 8U) {
+        usb_serve_ep0_setup(usbp);
+      }
+      else {
+        /* A SETUP packet is always 8 bytes. A shorter packet received here is
+           the stale zero length status packet of the control transfer that has
+           just completed: the core normally swallows it, but depending on the
+           bus timing it still raises OPKTRD. It must be discarded, feeding the
+           setup handler with 8 bytes read from an empty FIFO makes it answer a
+           bogus request and the next descriptor request (typically the next
+           interface during enumeration) then fails on the host side.*/
+        SK32_USB->CSR = SK32_CSR0_SEROPKTRD;
+      }
     }
     else {
       const USBOutEndpointState *osp0 = usbp->epc[0]->out_state;
@@ -868,6 +910,10 @@ void usb_lld_start(USBDriver *usbp) {
       rccEnableUSB(true);
       rccResetUSB();
 
+      /* The USB 48 MHz oscillator has to be trimmed against the host SOF,
+         exactly like the vendor driver does, see usb_lld_crs_start().*/
+      usb_lld_crs_start();
+
       /* Enabling the shared USB IRQ vector (HP and LP naming conventions
          map onto the same vector 31 on this device).*/
       nvicEnableVector(SK32_USB_NUMBER,
@@ -886,15 +932,6 @@ void usb_lld_start(USBDriver *usbp) {
 #if defined(SK32_USB_TRACE)
     usb_trace_event('C', (uint8_t)usbp->state, 0U, 0U);
 #endif
-
-    /* The D+ pull-up is applied by the caller (usbConnectBus) immediately after
-       this function returns. The USB PHY and its 48 MHz reference need some
-       time to settle after the clock/PLL/LDO programming and the peripheral
-       reset above: when the host starts enumerating too early the device
-       misses or corrupts the first control transfers and Windows then marks a
-       random HID interface as "Device Descriptor Request Failed" (until the
-       cable is replugged).*/
-    chThdSleepMilliseconds(SK32_USB_START_SETTLE_MS);
   }
 }
 
@@ -923,6 +960,9 @@ void usb_lld_stop(USBDriver *usbp) {
       SK32_USB->INTROUT2E = 0U;
 
       rccDisableUSB();
+
+      /* No SOF to trim against once the bus is gone.*/
+      usb_lld_crs_stop();
     }
 #endif /* SK32_USB_USE_USB1 */
   }
@@ -975,10 +1015,10 @@ void usb_lld_reset(USBDriver *usbp) {
   old_index = usb_ep_select(0);
   csr = SK32_USB->CSR;
   if ((csr & SK32_CSR0_OPKTRD) != 0U) {
-    SK32_USB->CSR |= SK32_CSR0_SEROPKTRD;
+    SK32_USB->CSR = SK32_CSR0_SEROPKTRD;
   }
   if ((csr & SK32_CSR0_SETUPEND) != 0U) {
-    SK32_USB->CSR |= SK32_CSR0_SERSETUPEND;
+    SK32_USB->CSR = SK32_CSR0_SERSETUPEND;
   }
   SK32_USB->INDEX = old_index;
 
@@ -1184,11 +1224,26 @@ void usb_lld_read_setup(USBDriver *usbp, usbep_t ep, uint8_t *buf) {
   /* Reading the 8 setup bytes from the EP0 FIFO window (direct access).*/
   usb_fifo_read(0U, buf, 8U);
 
+  /* The controller needs a short settling interval between the FIFO read and
+     the servicing of the packet (SEROPKTRD). Servicing it back to back was
+     measured to corrupt one control transfer every three or four cold boots
+     behind a full speed hub: Windows retried the report descriptor of the VIA
+     raw HID interface three times and then marked the interface as failed to
+     start (Problem code 10). The vendor driver inserts the same gap
+     implicitly, its USB_FifoRead() being an out of line byte loop.*/
+  {
+    volatile uint32_t settle = SK32_EP0_SETUP_SETTLE_LOOPS;
+
+    while (settle != 0U) {
+      settle--;
+    }
+  }
+
   /* If a SETUP packet is currently being served by the ISR the OPKTRD flag
      must be serviced after the data has been popped from the FIFO.*/
   if (ep0_setup_pending) {
     old_index = usb_ep_select(0);
-    SK32_USB->CSR |= SK32_CSR0_SEROPKTRD;
+    SK32_USB->CSR = SK32_CSR0_SEROPKTRD;
 #if defined(SK32_USB_TRACE)
     {
       uint8_t csrv = SK32_USB->CSR;
@@ -1300,7 +1355,7 @@ void usb_lld_start_in(USBDriver *usbp, usbep_t ep) {
       /* Zero length status packet of a control write transfer: DATEND makes
          the hardware send the packet and close the control transfer, the
          completion is then reported through the regular EP0 IN event.*/
-      SK32_USB->CSR |= SK32_CSR0_DATEND | SK32_CSR0_IPKTRD;
+      SK32_USB->CSR = SK32_CSR0_DATEND | SK32_CSR0_IPKTRD;
     }
     else {
       /* Data stage packet (full size, short packet or zero length packet
@@ -1308,12 +1363,15 @@ void usb_lld_start_in(USBDriver *usbp, usbep_t ep) {
          closes the whole data stage DATEND is set together with IPKTRD so
          that the controller stops NAKing the host's status OUT packet and
          completes the control transfer (see usb_ep0_in_datend()).*/
-      if (usb_ep0_in_datend(usbp, isp->txsize,
-                            isp->txsize - isp->txcnt - isp->txlast, n)) {
-        SK32_USB->CSR |= SK32_CSR0_DATEND | SK32_CSR0_IPKTRD;
+      bool datend = usb_ep0_in_datend(usbp, isp->txsize,
+                                      isp->txsize - isp->txcnt - isp->txlast,
+                                      n);
+
+      if (datend) {
+        SK32_USB->CSR = SK32_CSR0_DATEND | SK32_CSR0_IPKTRD;
       }
       else {
-        SK32_USB->CSR |= SK32_CSR0_IPKTRD;
+        SK32_USB->CSR = SK32_CSR0_IPKTRD;
       }
     }
   }
@@ -1356,10 +1414,10 @@ void usb_lld_stall_out(USBDriver *usbp, usbep_t ep) {
        acknowledgment.*/
     csr = SK32_USB->CSR;
     if ((csr & SK32_CSR0_OPKTRD) != 0U) {
-      SK32_USB->CSR |= SK32_CSR0_SENDST | SK32_CSR0_SEROPKTRD;
+      SK32_USB->CSR = SK32_CSR0_SENDST | SK32_CSR0_SEROPKTRD;
     }
     else {
-      SK32_USB->CSR |= SK32_CSR0_SENDST;
+      SK32_USB->CSR = SK32_CSR0_SENDST;
     }
   }
   else {
@@ -1387,7 +1445,7 @@ void usb_lld_stall_in(USBDriver *usbp, usbep_t ep) {
     usb_trace_event('T', (uint8_t)usbp->ep0state, SK32_USB->CSR, 0x02U);
     usb_trace_mark = 1U;
 #endif
-    SK32_USB->CSR |= SK32_CSR0_SENDST;
+    SK32_USB->CSR = SK32_CSR0_SENDST;
   }
   else {
     SK32_USB->CSR |= SK32_INCSR1_SENDST;
