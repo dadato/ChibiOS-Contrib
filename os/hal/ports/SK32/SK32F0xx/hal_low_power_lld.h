@@ -46,6 +46,19 @@
 #define SK32_HAL_USE_LOWPOWER               FALSE
 #endif
 
+/**
+ * @brief   Keeps the debug port clocked while the core sits in STOP.
+ * @details Setting DBGMCU_CR DBG_STOP keeps the AHB-AP/SWD clocked while the
+ *          core sleeps, so a wedged suspend can still be interrogated.  It
+ *          also keeps the debug logic running for the whole STOP window and
+ *          costs quiescent current, so it defaults to false and only builds
+ *          that must reach a RAM mailbox over SWD during STOP (unattended
+ *          test firmware) turn it on.
+ */
+#if !defined(SK32_STOP_KEEP_DBG_CLOCK) || defined(__DOXYGEN__)
+#define SK32_STOP_KEEP_DBG_CLOCK            FALSE
+#endif
+
 #if (SK32_HAL_USE_LOWPOWER == TRUE) || defined(__DOXYGEN__)
 
 /*===========================================================================*/
@@ -85,12 +98,12 @@ extern "C" {
  *          the SLEEPDEEP bit is cleared right after the wakeup.  If the STOP
  *          entry must be exited without a real reason (e.g. the periodic
  *          wake tick), the caller just loops and re-enters.
- * @note    Before the first entry the driver arms two guard rails: the
- *          DBGMCU_CR DBG_STOP bit so the debug port stays clocked while the
- *          core sleeps (a wedged suspend stays recoverable), and a 10 ms
- *          TIM6/LSI tick whose update interrupt feeds the EXTI29 wakeup
- *          event so STOP can never become terminal.  Both are left armed
- *          afterwards.
+ * @note    Before the first entry the driver arms a 10 ms TIM6/LSI tick whose
+ *          update interrupt feeds the EXTI29 wakeup event so STOP can never
+ *          become terminal; it stays armed afterwards.  The DBGMCU_CR
+ *          DBG_STOP bit is written only when @p SK32_STOP_KEEP_DBG_CLOCK is
+ *          enabled, because it keeps the debug logic clocked for the whole
+ *          sleep window.
  * @note    This function does NOT rebuild the clocks.  Call
  *          @p sk32_lowpower_stop_restore() after a confirmed wakeup.
  *

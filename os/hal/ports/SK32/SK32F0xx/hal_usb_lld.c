@@ -68,6 +68,15 @@
 /**< 3.3V range, supply from the internal LDO, LDO enabled. */
 #define SK32_PWR_CR_PHY_3V3_LDO        (SK32_PWR_CR_LDO_EN | SK32_PWR_CR_LDO_SEL)
 
+/**
+ * @brief   Delay between the USB peripheral bring-up and the D+ pull-up.
+ * @note   The host starts enumerating as soon as it sees the pull-up; the PHY
+ *         and its 48 MHz reference must be stable by then.
+ */
+#if !defined(SK32_USB_START_SETTLE_MS)
+#define SK32_USB_START_SETTLE_MS       20U
+#endif
+
 /*===========================================================================*/
 /* Driver exported variables.                                                */
 /*===========================================================================*/
@@ -148,11 +157,23 @@ static bool ep0_out_status_pending = false;
 /* from a thread and prints it on the debug UART. This block is only compiled */
 /* when SK32_USB_TRACE is defined (bring-up aid, normally disabled).          */
 /*===========================================================================*/
-#define USB_TRACE_RING_SIZE          2048U
+#if !defined(SK32_USB_TRACE_RING_SIZE)
+#define SK32_USB_TRACE_RING_SIZE     2048U
+#endif
+#define USB_TRACE_RING_SIZE          SK32_USB_TRACE_RING_SIZE
 
 static volatile uint8_t  usb_trace_ring[USB_TRACE_RING_SIZE];
 static volatile uint16_t usb_trace_wr;
 static volatile uint16_t usb_trace_rd;
+/* Set from the ISR when something worth dumping happened (EP0 stall, aborted
+   control transfer). The board side prints the ring only when this is set so
+   that normal enumerations cost nothing on the debug UART (the printing did
+   change the timing enough to hide the failure being chased).*/
+static volatile uint8_t  usb_trace_mark;
+/* Incremented on every recorded event: the board side uses it to detect that
+   the host stopped talking on EP0 (this is what happens when Windows gives up
+   after failing to read a descriptor, so the ring then holds the failure).*/
+static volatile uint16_t usb_trace_evt;
 
 static void usb_trace_byte(uint8_t b) {
   uint16_t wr;
@@ -163,13 +184,21 @@ static void usb_trace_byte(uint8_t b) {
   if (next >= USB_TRACE_RING_SIZE) {
     next = 0U;
   }
-  if (next != usb_trace_rd) {
-    usb_trace_ring[wr] = b;
-    usb_trace_wr       = next;
+  /* The ring is never drained while things are healthy: overwrite the oldest
+     byte so that it always holds the most recent events.*/
+  if (next == usb_trace_rd) {
+    uint16_t rd = (uint16_t)(usb_trace_rd + 1U);
+    if (rd >= USB_TRACE_RING_SIZE) {
+      rd = 0U;
+    }
+    usb_trace_rd = rd;
   }
+  usb_trace_ring[wr] = b;
+  usb_trace_wr       = next;
 }
 
 static void usb_trace_event(uint8_t tag, uint8_t a, uint8_t b, uint8_t c) {
+  usb_trace_evt++;
   usb_trace_byte(tag);
   usb_trace_byte(a);
   usb_trace_byte(b);
@@ -208,6 +237,25 @@ size_t sk32_usb_trace_drain(uint8_t *bp, size_t max) {
    the same ring buffer. Only used as a bring-up aid.*/
 void sk32_usb_trace_emit(uint8_t tag, uint8_t a, uint8_t b, uint8_t c) {
   usb_trace_event(tag, a, b, c);
+}
+
+/* Asks the board side to dump (and clear) the ring; returns the reason code
+   recorded by the ISR. 0 means nothing to report.*/
+uint8_t sk32_usb_trace_take_mark(void) {
+  uint8_t m = usb_trace_mark;
+  usb_trace_mark = 0U;
+  return m;
+}
+
+/* Number of recorded events so far, used by the board side to detect that the
+   host went quiet on EP0.*/
+uint16_t sk32_usb_trace_evt_count(void) {
+  return usb_trace_evt;
+}
+
+/* Lets the board side request a dump (bitwise OR into the mark).*/
+void sk32_usb_trace_mark_dump(uint8_t m) {
+  usb_trace_mark |= m;
 }
 #endif /* SK32_USB_TRACE */
 
@@ -449,11 +497,15 @@ static void usb_serve_out(USBDriver *usbp, usbep_t ep) {
      (exactly like the vendor driver does on the last OUT data packet).*/
   if (ep == 0U) {
     if ((osp->rxbuf == NULL) && (osp->rxsize == 0U)) {
-      /* Host's zero length status packet of a control read transfer: the
-         control transfer is completed on the controller side by DATEND
-         (the packet has already been acknowledged on the bus, this only
-         closes the controller state machine).*/
-      SK32_USB->CSR |= SK32_CSR0_SEROPKTRD | SK32_CSR0_DATEND;
+      /* Host's zero length status packet of a control read transfer: the data
+         stage has already been closed by DATEND on the last IN packet, so the
+         core clears DATEND itself when it completes this status stage. Only
+         the received packet is serviced here: writing DATEND again at this
+         point leaves the bit set into the next control transfer, where the
+         core then treats the first full size data packet as the end of the
+         data stage and answers the following IN token with a STALL (this is
+         exactly the intermittent GET_DESCRIPTOR(report) failure).*/
+      SK32_USB->CSR |= SK32_CSR0_SEROPKTRD;
     }
     else {
       if ((n < (size_t)epcp->out_maxsize) || (osp->rxpkts == 1U)) {
@@ -834,6 +886,15 @@ void usb_lld_start(USBDriver *usbp) {
 #if defined(SK32_USB_TRACE)
     usb_trace_event('C', (uint8_t)usbp->state, 0U, 0U);
 #endif
+
+    /* The D+ pull-up is applied by the caller (usbConnectBus) immediately after
+       this function returns. The USB PHY and its 48 MHz reference need some
+       time to settle after the clock/PLL/LDO programming and the peripheral
+       reset above: when the host starts enumerating too early the device
+       misses or corrupts the first control transfers and Windows then marks a
+       random HID interface as "Device Descriptor Request Failed" (until the
+       cable is replugged).*/
+    chThdSleepMilliseconds(SK32_USB_START_SETTLE_MS);
   }
 }
 
@@ -1286,6 +1347,10 @@ void usb_lld_stall_out(USBDriver *usbp, usbep_t ep) {
 
   old_index = usb_ep_select(ep);
   if (ep == 0U) {
+#if defined(SK32_USB_TRACE)
+    usb_trace_event('T', (uint8_t)usbp->ep0state, SK32_USB->CSR, 0x01U);
+    usb_trace_mark = 1U;
+#endif
     /* Stalling EP0: if a packet is pending it must be dropped at the same
        time, otherwise the STALL handshake would be overridden by the packet
        acknowledgment.*/
@@ -1318,6 +1383,10 @@ void usb_lld_stall_in(USBDriver *usbp, usbep_t ep) {
 
   old_index = usb_ep_select(ep);
   if (ep == 0U) {
+#if defined(SK32_USB_TRACE)
+    usb_trace_event('T', (uint8_t)usbp->ep0state, SK32_USB->CSR, 0x02U);
+    usb_trace_mark = 1U;
+#endif
     SK32_USB->CSR |= SK32_CSR0_SENDST;
   }
   else {

@@ -171,12 +171,16 @@ void sk32_lowpower_stop_enter(void) {
 
    uint32_t temp;
    temp = PWR->CR;
+#if (SK32_STOP_KEEP_DBG_CLOCK == TRUE) || defined(__DOXYGEN__)
   /* Guardrail: keep the debug logic clocked while the core sits in STOP.
      Without DBG_STOP the SWD/AHB-AP loses its clock together with the
      system clock and the part can neither be halted nor interrogated until
-     a hardware reset, which makes a stuck suspend unrecoverable in the
-     field.  Armed on the first STOP entry only. */
+     a hardware reset.  It is compiled in only for builds that need SWD
+     access during STOP (see SK32_STOP_KEEP_DBG_CLOCK): the bit keeps the
+     debug logic running for the whole sleep window and costs quiescent
+     current.  Armed on the first STOP entry only. */
   DBGMCU->CR |= DBGMCU_CR_DBG_STOP;
+#endif
 
   /* Make sure a periodic wake event exists before sleeping. */
   sk32_stop_wake_arm();
