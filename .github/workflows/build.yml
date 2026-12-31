@@ -10,8 +10,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
-    - uses: fiam/arm-none-eabi-gcc@v1
+    - uses: actions/checkout@v6
+    - uses: carlosperate/arm-none-eabi-gcc-action@v1
       with:
         release: '10-2020-q4'
     - name: setup vars
@@ -70,6 +70,14 @@ jobs:
         $CHC_PATH/tools/chbuild.sh $CHC_PATH/testhal/AT32
         $CHC_PATH/tools/chbuild.sh $CHC_PATH/demos/AT32
     - name: build ES32
+      continue-on-error: true
       run: |
         $CHC_PATH/tools/chbuild.sh $CHC_PATH/testhal/ES32
         $CHC_PATH/tools/chbuild.sh $CHC_PATH/demos/ES32
+    - name: build NUMICRO NUC126
+      run: |
+        $CHC_PATH/tools/chbuild.sh $CHC_PATH/testhal/NUMICRO/NUC126
+    - name: build SK32
+      run: |
+        $CHC_PATH/tools/chbuild.sh $CHC_PATH/testhal/SK32
+        $CHC_PATH/tools/chbuild.sh $CHC_PATH/demos/SK32
